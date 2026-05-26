@@ -6,12 +6,15 @@ An AI-powered research assistant that searches the web for information sources o
 
 ## ✨ Features
 
-- 🤖 **AI Agent** — uses `gpt-4o-mini` to reason and orchestrate tool calls
+- 🤖 **AI Agent** — uses `gpt-4o-mini` with `parallel_tool_calls=False` to safely orchestrate tool calls
 - 🌐 **Web Search** — powered by [Tavily](https://tavily.com/) for real-time, reliable results
-- 🧠 **Memory & Checkpointing** — `MemorySaver` persists the graph state across the pause/resume cycle
-- 🛑 **Human-in-the-Loop (HITL)** — the agent pauses after collecting sources and waits for user approval before continuing
-- ✅ **Source Selection** — user selects which sources to keep; the agent filters and returns only the approved ones
-- 🖥️ **Two interfaces** — a terminal CLI (`agent.py`) and a Gradio web UI (`app.py`)
+- 🧠 **Memory & Checkpointing** — `MemorySaver` persists graph state across the pause/resume cycle
+- 🛑 **Human-in-the-Loop (HITL)** — the agent pauses after collecting sources; you approve or reject before anything continues
+- ✅ **Approve & Filter** — select specific sources; the agent returns only what you approved
+- 🔄 **Reject & Re-search** — provide feedback and the agent performs a new, improved search
+- 🔑 **Key validation** — startup fails with a clear message if API keys are missing or not set
+- 🖥️ **Two interfaces** — terminal CLI (`agent.py`) and Gradio web UI (`app.py`)
+- 🗂️ **Modular architecture** — logic is split across `config/`, `agents/`, `tools/`, `services/`, and `ui/`
 
 ---
 
@@ -19,16 +22,31 @@ An AI-powered research assistant that searches the web for information sources o
 
 ```
 LangChain/
-├── agent.py        # Core LangGraph agent — terminal (CLI) version
-├── app.py          # Gradio web UI version
-└── .env            # API keys (not committed to source control)
+├── config/
+│   └── settings.py           # Loads .env, validates required API keys at startup
+├── agents/
+│   └── research_agent.py     # create_agent + system prompt + parallel_tool_calls=False
+├── tools/
+│   └── search_tool.py        # Tavily search tool initialization
+├── services/
+│   ├── graph_service.py      # StateGraph: search → human_review → finalize (+ reject loop)
+│   ├── approval_service.py   # Source parsing, checkbox label building, approve/reject helpers
+│   └── chat_service.py       # start_run / resume_run — bridges UI ↔ graph
+├── ui/
+│   ├── components.py         # All Gradio components declared as module-level objects
+│   └── handlers.py           # handle_search, handle_approve, handle_reject generators
+├── agent.py                  # CLI entry point
+├── app.py                    # Gradio web UI entry point
+├── .env                      # API keys (not committed — see .gitignore)
+├── .gitignore
+└── README.md
 ```
 
 ---
 
 ## ⚙️ Architecture
 
-The agent is built as a **3-node LangGraph `StateGraph`**:
+The agent is a **3-node LangGraph `StateGraph`** with a reject-and-re-search loop:
 
 ```
 [START]
@@ -36,15 +54,15 @@ The agent is built as a **3-node LangGraph `StateGraph`**:
    ▼
 ┌─────────┐     Tavily web search + GPT reasoning
 │ search  │  ──────────────────────────────────────▶  numbered list of sources
-└─────────┘
-   │
+└─────────┘  ◀──────────────────── (re-search with feedback)
+   │                                                  │
+   ▼                                                  │  reject
+┌──────────────┐   interrupt() pauses here            │
+│ human_review │  ────────────────────────────────────┘
+└──────────────┘   Command(resume=...) resumes here
+   │  approve
    ▼
-┌──────────────┐    interrupt() ← pauses here
-│ human_review │  ──────────────────────────────────▶  user selects sources
-└──────────────┘    Command(resume=...) ← resumes here
-   │
-   ▼
-┌──────────┐     GPT filters to selected sources only
+┌──────────┐     GPT filters down to selected sources only
 │ finalize │  ──────────────────────────────────────▶  final approved list
 └──────────┘
    │
@@ -56,26 +74,31 @@ The agent is built as a **3-node LangGraph `StateGraph`**:
 
 | Field | Type | Description |
 |---|---|---|
-| `topic` | `str` | The research topic entered by the user |
-| `sources` | `str` | Full numbered list of sources from the search agent |
-| `selected_sources` | `str` | User's selection (e.g. `"1,3,5"` or `"all"`) |
-| `final_answer` | `str` | The filtered, final list of approved sources |
+| `topic` | `str` | Research topic entered by the user |
+| `sources` | `str` | Numbered list of sources produced by the search agent |
+| `feedback` | `str` | Rejection message — fed back into `search` for a refined re-search |
+| `selected_sources` | `str` | Approval selection: comma-separated numbers or `"all"` |
+| `final_answer` | `str` | Final filtered and formatted list of approved sources |
 
 ### Human-in-the-Loop mechanism
 
-1. After the `search` node completes, the graph reaches `human_review`
-2. `interrupt(payload)` **pauses** the graph and returns control to the caller with the sources payload
-3. The user reviews and provides their selection
-4. `graph.invoke(Command(resume=user_input), config)` **resumes** the graph from where it paused
-5. The same `thread_id` in the config ensures `MemorySaver` can restore the frozen state
+1. After `search` completes, the graph enters `human_review`
+2. `interrupt(payload)` **pauses** the graph and returns the sources to the caller
+3. The user either **approves** (with an optional source selection) or **rejects** (with feedback text)
+4. `graph.invoke(Command(resume=payload), config)` **resumes** the graph
+5. On **approve** → `finalize` filters and returns results
+6. On **reject** → the graph routes back to `search` with the feedback, which the agent uses to improve its query
+7. The `thread_id` in the config allows `MemorySaver` to restore the frozen state across multiple `invoke()` calls
+
+### Why `parallel_tool_calls=False`?
+
+Without this flag, the LLM could call the search tool and try to approve results in the same step, bypassing the HITL interrupt entirely. Setting it to `False` ensures each tool call happens in its own step so the graph can pause at the right moment.
 
 ---
 
 ## 🖥️ Interfaces
 
-### 1. Terminal (CLI) — `agent.py`
-
-A straightforward command-line interface. The agent prints the sources, prompts for input, then prints the final filtered list.
+### 1. Terminal CLI — `agent.py`
 
 ```bash
 # Default topic
@@ -83,15 +106,13 @@ python agent.py
 
 # Custom topic
 python agent.py "quantum computing"
-python agent.py "climate change solutions"
 ```
 
 **Example session:**
 ```
 Searching for sources on: "quantum computing"
-────────────────────────────────────────────────────────────
-
-📋 SOURCES FOUND:
+------------------------------------------------------------
+ SOURCES FOUND:
 
 1. IBM Quantum — https://quantum.ibm.com/
    Summary: Official IBM platform for quantum computing...
@@ -99,14 +120,16 @@ Searching for sources on: "quantum computing"
 2. Nature: Quantum Information — https://www.nature.com/npjqi/
    Summary: Peer-reviewed journal covering quantum science...
 
-...
+------------------------------------------------------------
+Options:
+  [1] Approve selected sources
+  [2] Reject and re-search with feedback
 
-────────────────────────────────────────────────────────────
+Choose (1/2): 1
 
-Enter the numbers of the sources you want to keep (e.g. "1,3,5"), or type "all":
-> 1,3
+Enter source numbers to keep (e.g. 1,3,5) or press Enter for all: 1,3
 
-────────────────────────────────────────────────────────────
+------------------------------------------------------------
 ✅ Selected sources for topic: "quantum computing"
 
 1. IBM Quantum — ...
@@ -116,8 +139,6 @@ Enter the numbers of the sources you want to keep (e.g. "1,3,5"), or type "all":
 ---
 
 ### 2. Gradio Web UI — `app.py`
-
-A browser-based chat interface with interactive source selection.
 
 ```bash
 python app.py
@@ -129,10 +150,10 @@ python app.py
 | Step | What happens |
 |---|---|
 | 1 | User types a research topic and clicks **🔍 Search** |
-| 2 | Agent searches the web — a loading message appears in the chat |
-| 3 | Sources appear in the chat; a **CheckboxGroup** appears with all sources pre-checked |
-| 4 | User deselects unwanted sources and clicks **✅ Confirm Selection** |
-| 5 | Agent filters the list and displays the final approved sources in the chat |
+| 2 | Agent searches the web; chat shows a loading message |
+| 3 | Sources appear in the chat; all sources are pre-checked in a **CheckboxGroup** |
+| 4a — Approve | Uncheck unwanted sources → click **✅ Approve Selected** → final list displayed |
+| 4b — Reject | Type feedback → click **🔄 Reject & Re-search** → agent searches again → back to step 3 |
 
 ---
 
@@ -140,7 +161,7 @@ python app.py
 
 ### 1. Prerequisites
 
-- Python 3.10+
+- Python 3.10 – 3.13 *(Python 3.14 has Pydantic v1 incompatibilities)*
 - An [OpenAI API key](https://platform.openai.com/api-keys)
 - A [Tavily API key](https://app.tavily.com/)
 
@@ -152,41 +173,48 @@ pip install langchain langchain-openai langchain-tavily langgraph python-dotenv 
 
 ### 3. Configure API keys
 
-Edit `.env` in the project root:
+Fill in `.env` in the project root:
 
 ```env
 OPENAI_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
+
+# Optional overrides
+OPENAI_MODEL=gpt-4o-mini
+TAVILY_MAX_RESULTS=5
 ```
 
 ### 4. Run
 
 ```bash
-# Terminal version
-python agent.py "your topic here"
-
-# Web UI
+# Web UI (recommended)
 python app.py
+
+# Terminal CLI
+python agent.py "your topic here"
 ```
 
 ---
 
 ## 📦 Key Dependencies
 
-| Package | Version | Purpose |
-|---|---|---|
-| `langchain` | ≥0.3 | Agent orchestration (`create_agent`) |
-| `langchain-openai` | latest | GPT-4o-mini model integration |
-| `langchain-tavily` | latest | Tavily web search tool |
-| `langgraph` | ≥1.0 | `StateGraph`, `interrupt`, `Command`, `MemorySaver` |
-| `gradio` | ≥6.9 | Web UI with chat and checkboxes |
-| `python-dotenv` | latest | Load API keys from `.env` |
+| Package | Purpose |
+|---|---|
+| `langchain` | Agent orchestration (`create_agent`) |
+| `langchain-openai` | GPT-4o-mini model integration |
+| `langchain-tavily` | Tavily web search tool |
+| `langgraph` | `StateGraph`, `interrupt`, `Command`, `MemorySaver` |
+| `gradio` ≥6.9 | Web UI — chat, checkboxes, buttons |
+| `python-dotenv` | Load API keys from `.env` |
 
 ---
 
 ## 🔑 Environment Variables
 
-| Variable | Description |
-|---|---|
-| `OPENAI_API_KEY` | Your OpenAI API key |
-| `TAVILY_API_KEY` | Your Tavily search API key |
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `OPENAI_API_KEY` | ✅ | — | OpenAI API key |
+| `TAVILY_API_KEY` | ✅ | — | Tavily search API key |
+| `OPENAI_MODEL` | ✗ | `gpt-4o-mini` | OpenAI model to use |
+| `TAVILY_MAX_RESULTS` | ✗ | `5` | Max search results per query |
+
